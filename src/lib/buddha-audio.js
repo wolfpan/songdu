@@ -12,9 +12,9 @@ const TRACKS = [
   { id: 'dawn', name: '晨钟', desc: '古寺大钟 · 余韵悠长', src: './audio/dawn.mp3', xf: 0, pad: 0 },
   { id: 'bowl', name: '颂钵', desc: '钵音袅袅 · 泛音相和', src: './audio/bowl.mp3', xf: 1.0, pad: 0 },
   { id: 'mount', name: '空山', desc: '山岚虚静 · 风过林梢', src: './audio/mount.mp3', xf: 0.25, pad: 0 },
-  { id: 'birds', name: '鸟鸣', desc: '山间啼啭 · 婉转成趣', src: './audio/birds.m4a', xf: 0.25, pad: 0 },
+  { id: 'birds', name: '鸟鸣', desc: '山间啼啭 · 婉转成趣', src: './audio/birds.mp3', xf: 0.5, pad: 0 },
   { id: 'stream', name: '溪流', desc: '涧水如练 · 浑厚连绵', src: './audio/stream.mp3', xf: 0.25, pad: 0 },
-  { id: 'drone', name: '梵音', desc: '低吟回荡 · 如海潮音', src: './audio/drone.m4a', xf: 0.25, pad: 0 },
+  { id: 'drone', name: '梵音', desc: '低吟回荡 · 如海潮音', src: './audio/drone.mp3', xf: 1.0, pad: 0 },
   { id: 'rain', name: '夜雨', desc: '檐雨点滴 · 隔窗淅沥', src: './audio/rain.mp3', xf: 0.25, pad: 0 },
   { id: 'muyu', name: '木鱼', desc: '笃笃有节 · 静室清音', src: './audio/muyu.mp3', xf: 0, pad: 0.9 },
 ]

@@ -7,7 +7,7 @@
 
 | 曲目 | 文件 | 录音 | 作者 | 来源 | 时长 |
 |---|---|---|---|---|---|
-| 晨钟 | `dawn.mp3` | Bell at Daitokuji temple, kyoto.wav（京都大德寺钟） | nahmandub | [Freesound 131348](https://freesound.org/s/131348/) | 7.7s |
+| 晨钟 | `dawn.mp3` | Temple Bell, Valley of the Temples（夏威夷平等院日本铸青铜大钟，木槌撞钟实录） | Mista Bumpy | [Freesound 232333](https://freesound.org/people/Mista%20Bumpy/sounds/232333/) | 90s |
 | 颂钵 | `bowl.mp3` | SingingBowl.wav | Monkay | [Freesound 48325](https://freesound.org/people/Monkay/sounds/48325/) | 60s |
 | 空山 | `mount.mp3` | Wind through trees (loop) | NomadApe | [Freesound 444921](https://freesound.org/people/NomadApe/sounds/444921/) | 70s |
 | 鸟鸣 | `birds.mp3` | Birds Chirping on a Tree 3 | freelibras | [Freesound 327447](https://freesound.org/people/freelibras/sounds/327447/) | 45s |

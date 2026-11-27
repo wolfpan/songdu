@@ -31,6 +31,16 @@ function isGatha(o) {
   return clauses.every((c) => c.length === len)
 }
 
+// 原文段可写作纯字符串，偈颂交给 isGatha 推断；也可写作 { o, g } 显式标注，标注优先。
+// 等长短句的散文会被 isGatha 误判为偈颂（如金刚经「佛说微尘众，则非微尘众，是名微尘众。」），以此改正
+function resolvePara(rp, where) {
+  if (typeof rp === 'string') return { o: rp, g: isGatha(rp) }
+  if (!rp || typeof rp.o !== 'string' || typeof rp.g !== 'boolean') {
+    throw new Error(`${where}: 段落须为字符串或 { o, g }`)
+  }
+  return { o: rp.o, g: rp.g }
+}
+
 function loadTranslations(id) {
   const dir = join(ROOT, 'translations', id)
   if (!existsSync(dir)) return new Map()
@@ -74,9 +84,10 @@ for (const s of raw) {
       warn++
       console.warn(`[warn] ${s.id} 第${no}章 白话覆盖 ${cur}/${ch.paras.length}`)
     }
-    const paras = ch.paras.map((o, i) => {
+    const paras = ch.paras.map((rp, i) => {
+      const { o, g } = resolvePara(rp, `${s.id} 第${no}章 第${i + 1}段`)
       const p = { i, o, v: vmap[i] }
-      if (isGatha(o)) p.g = true
+      if (g) p.g = true
       search.push({ s: s.id, c: no, p: i, o, v: vmap[i] })
       return p
     })

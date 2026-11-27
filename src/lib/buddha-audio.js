@@ -1,24 +1,28 @@
 /* ============================================================
-   颂读 · 梵音引擎（复用自般若藏 audio.js，Web Audio 本地合成）
+   颂读 · 梵音引擎（真实录音版）
    八曲：晨钟 / 颂钵 / 空山 / 鸟鸣 / 溪流 / 梵音 / 夜雨 / 木鱼
-   引擎原样保留；自建底部控制条移除，状态经 onState 通知 UI。
+   全部为 CC0 真实录音（出处见 THIRD_PARTY_NOTICES.md），
+   Web Audio 无缝循环播放；保留原合成引擎的对外 API、
+   150 秒自动轮播与交叉淡化过渡。
    ============================================================ */
 
 const TRACKS = [
-  { id: 'dawn', name: '晨钟', desc: '古寺大钟 · 远山风息' },
-  { id: 'bowl', name: '颂钵', desc: '钵音袅袅 · 泛音相和' },
-  { id: 'mount', name: '空山', desc: '山岚虚静 · 偶闻孤磬' },
-  { id: 'birds', name: '鸟鸣', desc: '山间啼啭 · 婉转成趣' },
-  { id: 'stream', name: '溪流', desc: '涧水如练 · 浑厚连绵' },
-  { id: 'drone', name: '梵音', desc: '低吟回荡 · 如海潮音' },
-  { id: 'rain', name: '夜雨', desc: '檐雨点滴 · 钟声在远' },
-  { id: 'muyu', name: '木鱼', desc: '笃笃有节 · 静室清音' },
+  // xf: 循环点折叠淡化秒数（0 = 录音本身已无缝或首尾天然衔接）
+  // pad: 尾部补静音秒数（调节单击类录音的循环周期）
+  { id: 'dawn', name: '晨钟', desc: '古寺大钟 · 余韵悠长', src: './audio/dawn.mp3', xf: 0, pad: 0 },
+  { id: 'bowl', name: '颂钵', desc: '钵音袅袅 · 泛音相和', src: './audio/bowl.mp3', xf: 1.0, pad: 0 },
+  { id: 'mount', name: '空山', desc: '山岚虚静 · 风过林梢', src: './audio/mount.mp3', xf: 0.25, pad: 0 },
+  { id: 'birds', name: '鸟鸣', desc: '山间啼啭 · 婉转成趣', src: './audio/birds.m4a', xf: 0.25, pad: 0 },
+  { id: 'stream', name: '溪流', desc: '涧水如练 · 浑厚连绵', src: './audio/stream.mp3', xf: 0.25, pad: 0 },
+  { id: 'drone', name: '梵音', desc: '低吟回荡 · 如海潮音', src: './audio/drone.m4a', xf: 0.25, pad: 0 },
+  { id: 'rain', name: '夜雨', desc: '檐雨点滴 · 隔窗淅沥', src: './audio/rain.mp3', xf: 0.25, pad: 0 },
+  { id: 'muyu', name: '木鱼', desc: '笃笃有节 · 静室清音', src: './audio/muyu.mp3', xf: 0, pad: 0.9 },
 ]
 const TRACK_SECONDS = 150 // 每曲约两分半后自动换下一曲，循环往复
+const CACHE_MAX = 3 // 解码后的缓冲最多缓存三份（当前 + 预取 + 余量）
 
 let ctx = null // AudioContext
 let master = null // 主增益
-let wetIn = null // 混响输入
 let trackGain = null // 当前曲目增益（切曲淡出用）
 let playing = false
 let trackIdx = 0
@@ -26,7 +30,9 @@ let loop = false // 单曲循环
 let volume = 0.75
 let timers = [] // setTimeout 句柄
 let live = [] // 需要停止的持续声源
+let loadSeq = 0 // 加载序号：切曲/停止后作废旧的异步加载
 const listeners = []
+const bufCache = new Map() // idx -> Promise<AudioBuffer>（已做循环与响度处理）
 
 /* ---------- 基础图 ---------- */
 function ensureCtx() {
@@ -34,291 +40,77 @@ function ensureCtx() {
   ctx = new (window.AudioContext || window.webkitAudioContext)()
   master = ctx.createGain()
   master.gain.value = volume
+  master.connect(ctx.destination)
+}
 
-  // 合成混响：2.8 秒指数衰减白噪脉冲
-  const conv = ctx.createConvolver()
-  const len = Math.floor(ctx.sampleRate * 2.8)
-  const ir = ctx.createBuffer(2, len, ctx.sampleRate)
-  for (let c = 0; c < 2; c++) {
-    const d = ir.getChannelData(c)
-    for (let i = 0; i < len; i++) {
-      d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.6)
+/* ---------- 采样处理 ---------- */
+
+// 把解码后的录音整理为可无缝循环、响度一致的缓冲：
+// 1) 尾部补静音（pad，用于单击类录音放慢节奏）
+// 2) 将末尾 xf 秒线性折叠进开头 xf 秒，消除循环点接缝
+// 3) 响度归一：目标 RMS 0.05，峰值不超过 0.85（稀疏敲击声自然落到峰值归一）
+function prepare(raw, t) {
+  const sr = raw.sampleRate
+  const ch = raw.numberOfChannels
+  const padN = Math.floor((t.pad || 0) * sr)
+  const xfN = Math.min(Math.floor((t.xf || 0) * sr), Math.floor(raw.length / 4))
+  const L = raw.length + padN // 补静音后的虚拟总长
+  const outLen = L - xfN
+  const out = ctx.createBuffer(ch, outLen, sr)
+  let sum = 0
+  let peak = 0
+  let n = 0
+  for (let c = 0; c < ch; c++) {
+    const src = raw.getChannelData(c)
+    const dst = out.getChannelData(c)
+    dst.set(src.subarray(0, Math.min(src.length, outLen)))
+    for (let i = 0; i < xfN; i++) {
+      const w = i / xfN
+      const tailIdx = L - xfN + i
+      const tail = tailIdx < raw.length ? src[tailIdx] : 0
+      dst[i] = dst[i] * w + tail * (1 - w)
+    }
+    for (let i = 0; i < outLen; i++) {
+      const s = dst[i]
+      sum += s * s
+      const a = Math.abs(s)
+      if (a > peak) peak = a
+      n++
     }
   }
-  conv.buffer = ir
-  wetIn = ctx.createGain()
-  wetIn.gain.value = 0.9
-  const wetOut = ctx.createGain()
-  wetOut.gain.value = 0.55
-
-  master.connect(ctx.destination)
-  wetIn.connect(conv)
-  conv.connect(wetOut)
-  wetOut.connect(ctx.destination)
-}
-
-/* ---------- 音色 ---------- */
-
-// 一记钟/钵：非谐波泛音 + 指数衰减，strike 感
-function bell(t, f0, dur, peak, muffle) {
-  const partials = [[1, 1], [2.0, 0.48], [2.92, 0.3], [3.98, 0.2], [5.4, 0.1], [6.82, 0.06]]
-  const lp = ctx.createBiquadFilter()
-  lp.type = 'lowpass'
-  lp.frequency.value = muffle || 5200
-  lp.connect(trackGain)
-  lp.connect(wetIn)
-  partials.forEach(([ratio, amp]) => {
-    const o = ctx.createOscillator()
-    o.type = 'sine'
-    o.frequency.value = f0 * ratio * (1 + (Math.random() - 0.5) * 0.002)
-    const g = ctx.createGain()
-    const p = peak * amp
-    g.gain.setValueAtTime(0, t)
-    g.gain.linearRampToValueAtTime(p, t + 0.008)
-    g.gain.exponentialRampToValueAtTime(0.0001, t + dur * (0.55 + 0.45 * (1 - amp)))
-    o.connect(g)
-    g.connect(lp)
-    o.start(t)
-    o.stop(t + dur + 0.2)
-  })
-}
-
-// 持续音垫：两三个失谐正弦缓缓呼吸
-function pad(freqs, level, breatheHz) {
-  const g = ctx.createGain()
-  g.gain.value = 0
-  g.gain.linearRampToValueAtTime(level, ctx.currentTime + 6)
-  const lfo = ctx.createOscillator()
-  lfo.frequency.value = breatheHz || 0.07
-  const lfoG = ctx.createGain()
-  lfoG.gain.value = level * 0.5
-  lfo.connect(lfoG)
-  lfoG.connect(g.gain)
-  lfo.start()
-  g.connect(trackGain)
-  g.connect(wetIn)
-  freqs.forEach((f, i) => {
-    const o = ctx.createOscillator()
-    o.type = i === 0 ? 'sine' : 'triangle'
-    o.frequency.value = f * (1 + (i - 1) * 0.0015)
-    const og = ctx.createGain()
-    og.gain.value = i === 0 ? 1 : 0.4
-    o.connect(og)
-    og.connect(g)
-    o.start()
-    live.push(o)
-  })
-  live.push(lfo)
-}
-
-// 循环噪声底（风 / 雨 / 溪）
-function noise(kind) {
-  const len = ctx.sampleRate * 3
-  const buf = ctx.createBuffer(1, len, ctx.sampleRate)
-  const d = buf.getChannelData(0)
-  let last = 0
-  for (let i = 0; i < len; i++) {
-    const w = Math.random() * 2 - 1
-    last = (last + 0.02 * w) / 1.02 // 简单棕化
-    d[i] = kind === 'wind' ? last * 3.2 : kind === 'rain' ? w * 0.5 + last * 2.2 : last * 3.2 + w * 0.3
+  const rms = Math.sqrt(sum / (n || 1))
+  const gain = Math.min(0.05 / (rms || 1), 0.85 / (peak || 1))
+  if (Math.abs(gain - 1) > 0.01) {
+    for (let c = 0; c < ch; c++) {
+      const dst = out.getChannelData(c)
+      for (let i = 0; i < outLen; i++) dst[i] *= gain
+    }
   }
-  const src = ctx.createBufferSource()
-  src.buffer = buf
-  src.loop = true
-  const f = ctx.createBiquadFilter()
-  const g = ctx.createGain()
-  g.gain.value = 0
-  g.gain.linearRampToValueAtTime(
-    kind === 'stream' ? 0.075 : kind === 'stream-wash' ? 0.035 : kind === 'rain' ? 0.05 : 0.045,
-    ctx.currentTime + 5
-  )
-  if (kind === 'wind') { // 风的起伏
-    f.type = 'lowpass'
-    f.frequency.value = 420
-    const lfo = ctx.createOscillator()
-    lfo.frequency.value = 0.05
-    const lg = ctx.createGain()
-    lg.gain.value = 260
-    lfo.connect(lg)
-    lg.connect(f.frequency)
-    lfo.start()
-    live.push(lfo)
-  } else if (kind === 'stream') { // 水底浑厚，缓缓呼吸
-    f.type = 'lowpass'
-    f.frequency.value = 380
-    const lfo = ctx.createOscillator()
-    lfo.frequency.value = 0.09
-    const lg = ctx.createGain()
-    lg.gain.value = 0.02
-    lfo.connect(lg)
-    lg.connect(g.gain)
-    lfo.start()
-    live.push(lfo)
-  } else if (kind === 'stream-wash') { // 中层水色，水路缓移
-    f.type = 'bandpass'
-    f.frequency.value = 900
-    f.Q.value = 0.6
-    const lfo = ctx.createOscillator()
-    lfo.frequency.value = 0.17
-    const lg = ctx.createGain()
-    lg.gain.value = 0.012
-    lfo.connect(lg)
-    lg.connect(g.gain)
-    lfo.start()
-    live.push(lfo)
-    const wl = ctx.createOscillator()
-    wl.frequency.value = 0.05
-    const wg = ctx.createGain()
-    wg.gain.value = 150
-    wl.connect(wg)
-    wg.connect(f.frequency)
-    wl.start()
-    live.push(wl)
-  } else {
-    f.type = 'bandpass'
-    f.frequency.value = 1400
-    f.Q.value = 0.5
+  return out
+}
+
+function loadBuffer(idx) {
+  let p = bufCache.get(idx)
+  if (p) return p
+  const t = TRACKS[idx]
+  p = fetch(t.src)
+    .then((r) => {
+      if (!r.ok) throw new Error(`${t.src}: ${r.status}`)
+      return r.arrayBuffer()
+    })
+    .then((ab) => ctx.decodeAudioData(ab))
+    .then((raw) => prepare(raw, t))
+  p.catch(() => bufCache.delete(idx)) // 失败不缓存，下次重试
+  bufCache.set(idx, p)
+  if (bufCache.size > CACHE_MAX) {
+    const oldest = bufCache.keys().next().value
+    if (oldest !== idx) bufCache.delete(oldest)
   }
-  src.connect(f)
-  f.connect(g)
-  g.connect(trackGain)
-  if (kind === 'rain') g.connect(wetIn)
-  src.start()
-  live.push(src)
-}
-
-// 一声鸟啼：正弦快速滑频，短促婉转
-function chirp(t, f0, f1, dur, peak) {
-  const o = ctx.createOscillator()
-  o.type = 'sine'
-  o.frequency.setValueAtTime(f0, t)
-  o.frequency.exponentialRampToValueAtTime(f1, t + dur)
-  const g = ctx.createGain()
-  g.gain.setValueAtTime(0, t)
-  g.gain.linearRampToValueAtTime(peak, t + dur * 0.15)
-  g.gain.exponentialRampToValueAtTime(0.0001, t + dur)
-  o.connect(g)
-  g.connect(trackGain)
-  g.connect(wetIn)
-  o.start(t)
-  o.stop(t + dur + 0.1)
-}
-
-// 一记木鱼：噪声敲击瞬态 + 木质共鸣泛音（低而闷，求温润不求亮）
-function muyuHit(t, peak) {
-  const lp = ctx.createBiquadFilter()
-  lp.type = 'lowpass'
-  lp.frequency.value = 1800
-  lp.connect(trackGain)
-  lp.connect(wetIn)
-  const nlen = Math.floor(ctx.sampleRate * 0.05)
-  const nbuf = ctx.createBuffer(1, nlen, ctx.sampleRate)
-  const nd = nbuf.getChannelData(0)
-  for (let i = 0; i < nlen; i++) nd[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / nlen, 3)
-  const nsrc = ctx.createBufferSource()
-  nsrc.buffer = nbuf
-  const nf = ctx.createBiquadFilter()
-  nf.type = 'bandpass'
-  nf.frequency.value = 700
-  nf.Q.value = 1.0
-  const ng = ctx.createGain()
-  ng.gain.value = peak * 0.55
-  nsrc.connect(nf)
-  nf.connect(ng)
-  ng.connect(lp)
-  nsrc.start(t)
-  ;[[430, 1], [660, 0.45], [1050, 0.18]].forEach(([f, a]) => {
-    const o = ctx.createOscillator()
-    o.type = 'sine'
-    o.frequency.value = f * (1 + (Math.random() - 0.5) * 0.01)
-    const g = ctx.createGain()
-    g.gain.setValueAtTime(0, t)
-    g.gain.linearRampToValueAtTime(peak * a, t + 0.006)
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.14 + a * 0.18)
-    o.connect(g)
-    g.connect(lp)
-    o.start(t)
-    o.stop(t + 0.6)
-  })
+  return p
 }
 
 const later = (fn, ms) => timers.push(setTimeout(fn, ms))
 const now = () => ctx.currentTime
-
-/* ---------- 曲目编排 ---------- */
-const SCENES = {
-  dawn() { // 晨钟：大钟 98Hz，九至十四秒一响
-    pad([49, 98, 147], 0.05, 0.05)
-    noise('wind')
-    ;(function strike() {
-      bell(now() + 0.05, 98 + Math.random() * 4, 13, 0.5, 3800)
-      later(strike, 9000 + Math.random() * 5000)
-    })()
-  },
-  bowl() { // 颂钵：D 系泛音，六至十秒一轮
-    pad([73.4, 146.8], 0.045, 0.08)
-    const notes = [146.8, 220, 293.7, 146.8]
-    let i = 0
-    ;(function strike() {
-      bell(now() + 0.05, notes[i % notes.length], 16, 0.34, 3200)
-      if (Math.random() < 0.35) bell(now() + 0.9, notes[(i + 2) % notes.length] * 2, 9, 0.1, 4200)
-      i++
-      later(strike, 6000 + Math.random() * 4200)
-    })()
-  },
-  mount() { // 空山：薄雾音垫 + 稀疏孤磬
-    pad([110, 165, 220], 0.04, 0.045)
-    noise('wind')
-    ;(function strike() {
-      bell(now() + 0.05, 660, 8, 0.1, 3000)
-      later(strike, 14000 + Math.random() * 12000)
-    })()
-  },
-  birds() { // 鸟鸣：啼啭成句，微风为底
-    noise('wind')
-    ;(function phrase() {
-      const notes = 2 + Math.floor(Math.random() * 5)
-      const base = 1700 + Math.random() * 1500
-      let t = now() + 0.1
-      for (let i = 0; i < notes; i++) {
-        const f = base * (0.85 + Math.random() * 0.4)
-        const up = Math.random() < 0.65
-        chirp(t, f, up ? f * (1.3 + Math.random() * 0.6) : f * (0.5 + Math.random() * 0.3),
-          0.07 + Math.random() * 0.13, 0.07 + Math.random() * 0.05)
-        t += 0.09 + Math.random() * 0.2
-      }
-      later(phrase, 2200 + Math.random() * 6500)
-    })()
-  },
-  stream() { // 溪流：浑厚水底 + 中层水色，连贯如练，无沙无泡
-    noise('stream')
-    noise('stream-wash')
-  },
-  drone() { // 梵音：低频和声回荡 + 极疏低钟
-    pad([65.4, 98, 130.8, 196], 0.055, 0.03)
-    ;(function strike() {
-      bell(now() + 0.05, 65.4, 18, 0.3, 2400)
-      later(strike, 20000 + Math.random() * 10000)
-    })()
-  },
-  rain() { // 夜雨：檐雨 + 远钟（闷）
-    noise('rain')
-    pad([87.3, 130.8], 0.035, 0.06)
-    ;(function strike() {
-      bell(now() + 0.05, 110, 12, 0.26, 1600)
-      later(strike, 16000 + Math.random() * 9000)
-    })()
-  },
-  muyu() { // 木鱼：笃笃成节，两三秒一击，偶有双击，静里闻声
-    pad([98, 147], 0.018, 0.04)
-    ;(function beat() {
-      const t = now() + 0.05
-      muyuHit(t, 0.28)
-      if (Math.random() < 0.25) muyuHit(t + 0.3, 0.18)
-      later(beat, 2200 + Math.random() * 1000)
-    })()
-  },
-}
 
 /* ---------- 播放控制 ---------- */
 function stopAll(fadeSec = 3) { // 旧曲淡出：声源延迟到淡出结束才停，与新曲淡入重叠过渡
@@ -338,9 +130,9 @@ function stopAll(fadeSec = 3) { // 旧曲淡出：声源延迟到淡出结束才
       }
     }, (fadeSec + 0.3) * 1000)
   }
-  live.forEach((n) => {
+  live.forEach((s) => {
     try {
-      n.stop(now() + fadeSec + 0.1)
+      s.stop(now() + fadeSec + 0.1)
     } catch (e) {
       /* already stopped */
     }
@@ -350,12 +142,41 @@ function stopAll(fadeSec = 3) { // 旧曲淡出：声源延迟到淡出结束才
 }
 
 function playScene() {
-  trackGain = ctx.createGain()
-  trackGain.gain.value = 0
-  trackGain.gain.linearRampToValueAtTime(1, now() + 2.5)
-  trackGain.connect(master)
-  SCENES[TRACKS[trackIdx].id]()
-  scheduleRotate()
+  const seq = ++loadSeq
+  const idx = trackIdx
+  const g = ctx.createGain()
+  g.gain.value = 0
+  g.connect(master)
+  trackGain = g
+  loadBuffer(idx)
+    .then((buf) => {
+      if (seq !== loadSeq || !playing) {
+        try {
+          g.disconnect()
+        } catch (e) {
+          /* stale */
+        }
+        return
+      }
+      g.gain.setValueAtTime(0, now())
+      g.gain.linearRampToValueAtTime(1, now() + 2.5)
+      const src = ctx.createBufferSource()
+      src.buffer = buf
+      src.loop = true
+      src.connect(g)
+      src.start()
+      live.push(src)
+      scheduleRotate()
+      if (!loop) loadBuffer((idx + 1) % TRACKS.length).catch(() => {}) // 预取下一曲
+    })
+    .catch((err) => {
+      console.warn('[梵音] 音频加载失败', err)
+      if (seq === loadSeq) {
+        playing = false
+        stopAll(0.5)
+        emitState()
+      }
+    })
 }
 
 function scheduleRotate() { // 列表循环：一曲约 150 秒后换下一曲；单曲循环时原曲重来
@@ -396,6 +217,7 @@ export function start() {
 
 export function stop() {
   playing = false
+  loadSeq++
   stopAll(1.5)
   emitState()
 }

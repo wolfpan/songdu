@@ -9,7 +9,7 @@
 const TRACKS = [
   // xf: 循环点折叠淡化秒数（0 = 录音本身已无缝或首尾天然衔接）
   // pad: 尾部补静音秒数（调节单击类录音的循环周期）
-  { id: 'dawn', name: '晨钟', desc: '古寺大钟 · 余韵悠长', src: './audio/dawn.mp3', xf: 0.25, pad: 0 },
+  { id: 'dawn', name: '晨钟', desc: '古寺大钟 · 余韵悠长', src: './audio/dawn-bonsho.mp3', xf: 0.25, pad: 0 },
   { id: 'bowl', name: '颂钵', desc: '钵音袅袅 · 泛音相和', src: './audio/bowl.mp3', xf: 1.0, pad: 0 },
   { id: 'mount', name: '空山', desc: '山岚虚静 · 风过林梢', src: './audio/mount.mp3', xf: 0.25, pad: 0 },
   { id: 'birds', name: '鸟鸣', desc: '山间啼啭 · 婉转成趣', src: './audio/birds.mp3', xf: 0.5, pad: 0 },
